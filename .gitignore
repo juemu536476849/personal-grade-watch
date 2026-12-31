@@ -1,0 +1,17 @@
+# Private installation data: never commit credentials or grades.
+data/
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.test-work/
+.coverage
+htmlcov/
+.taste-skill/
+.impeccable/

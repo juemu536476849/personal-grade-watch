@@ -6,11 +6,11 @@ import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
-from .engine import Engine, export_csv
+from .engine import ARTIFACT_FILES, Engine, export_csv
 from .lock import InstallationLock
-from .setup import FormError, capabilities, pick_csv, preview, probe, send_test_mail
+from .setup import FormError, preview, probe, send_test_mail
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,7 +29,7 @@ def make_handler(engine, web_root):
             origin = self.headers.get('Origin')
             return host in allowed and (origin is None or origin == 'http://' + host)
 
-        def respond(self, status, body, mime='application/json; charset=utf-8', attachment=False):
+        def respond(self, status, body, mime='application/json; charset=utf-8', attachment=None):
             self.send_response(status)
             self.send_header('Content-Type', mime)
             self.send_header('Content-Length', str(len(body)))
@@ -38,7 +38,9 @@ def make_handler(engine, web_root):
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             if attachment:
-                self.send_header('Content-Disposition', 'attachment; filename="grades.csv"')
+                ascii_name = ''.join(c if 32 <= ord(c) < 127 and c not in '"\\' else '_' for c in attachment)
+                self.send_header('Content-Disposition',
+                                 f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(attachment)}")
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -63,12 +65,19 @@ def make_handler(engine, web_root):
                 with engine.lock:
                     data = {**engine.settings.public(), 'settings_revision': settings_revision}
                 self.reply(data)
-            elif route == '/api/capabilities':
-                with engine.lock:
-                    cfg = engine.settings.effective()
-                self.reply(capabilities(cfg))
             elif route == '/api/export':
-                self.respond(200, export_csv(engine.status()['grades']), 'text/csv; charset=utf-8', True)
+                self.respond(200, export_csv(engine.status()['grades']), 'text/csv; charset=utf-8', 'grades.csv')
+            elif route.startswith('/api/artifact/'):
+                artifact_key = route.rsplit('/', 1)[-1]
+                if artifact_key not in ARTIFACT_FILES:
+                    self.reply(error='文件不存在', status=404)
+                    return
+                file = engine.root / 'data' / 'output' / ARTIFACT_FILES[artifact_key]
+                if not file.is_file():
+                    self.reply(error='文件尚未生成，请先完成一次成绩检查', status=404)
+                    return
+                mime = {'.html': 'text/html', '.csv': 'text/csv', '.pdf': 'application/pdf'}[file.suffix]
+                self.respond(200, file.read_bytes(), mime + '; charset=utf-8', file.name)
             elif route in ('/', '/index.html', '/app.js', '/setup.js', '/dashboard.js', '/icons.svg', '/style.css'):
                 file = Path(web_root) / ('index.html' if route == '/' else route[1:])
                 if not file.is_file():
@@ -127,10 +136,6 @@ def make_handler(engine, web_root):
                             with engine.lock:
                                 engine.busy = False
                     self.reply(data)
-                elif route == '/api/pick-csv':
-                    if self.client_address[0] != '127.0.0.1' or self.headers.get('Origin') is None:
-                        raise FormError('csv_path', '仅允许本机同源页面选择文件', 403)
-                    self.reply(pick_csv())
                 elif route in actions:
                     self.reply(actions[route]())
                 elif route == '/api/reset':
@@ -143,11 +148,11 @@ def make_handler(engine, web_root):
             except FormError as exc:
                 self.reply(error=str(exc), field=exc.field, status=exc.status)
             except (ValueError, RecursionError):
-                self.reply(error='请求格式不正确，请检查 JSON 或先配置成绩来源', field='source', status=400)
+                self.reply(error='请求格式不正确，请检查 JSON 或先填写教务配置', field='route', status=400)
             except RuntimeError:
-                self.reply(error='当前无法操作，请等待检查结束或重启后检查数据目录', field='source', status=409)
+                self.reply(error='当前无法操作，请等待检查结束或重启后检查数据目录', field='route', status=409)
             except Exception:
-                self.reply(error='操作失败，请检查本机数据目录权限', field='source', status=500)
+                self.reply(error='操作失败，请检查本机数据目录权限', field='route', status=500)
 
     return Handler
 
@@ -167,10 +172,10 @@ class LocalServer(ThreadingHTTPServer):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='个人成绩监控 · 本机单人平台')
+    parser = argparse.ArgumentParser(description='中国农业大学 · 个人成绩监控')
     parser.add_argument('--port', type=int, default=8770)
     parser.add_argument('--no-open', action='store_true')
-    parser.add_argument('--start', action='store_true', help='启动后自动监控，需先配置来源')
+    parser.add_argument('--start', action='store_true', help='启动后自动监控，需先配置教务账号')
     args = parser.parse_args(argv)
     try:
         installation_lock = InstallationLock(ROOT)
@@ -207,7 +212,7 @@ def main(argv=None):
             try:
                 engine.start()
             except ValueError:
-                print('尚未配置来源，请打开设置完成配置。', flush=True)
+                print('尚未配置教务账号，请打开设置完成配置。', flush=True)
         if not args.no_open and not shutdown_requested:
             webbrowser.open(url)
         server.serve_forever(poll_interval=.2)

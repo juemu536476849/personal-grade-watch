@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="在自己的电脑上定时检查成绩，查看课程变动，设置邮件提醒。">
-  <title>个人成绩监控</title>
+  <meta name="description" content="中国农业大学个人成绩监控：定时检查成绩更新，支持邮件提醒与成绩单归档。">
+  <title>成绩监控 · 中国农业大学</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
@@ -12,116 +12,167 @@
 <body>
 <a class="skip" href="#main">跳到正文</a>
 <header><div class="wrap bar">
-  <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#214fe0"/><path d="M6 14l12-6 12 6-12 6zM10 19v6q8 6 16 0v-6l-8 4z" fill="white"/><circle cx="28" cy="25" r="4" fill="#ffca55"/></svg>成绩监控</div>
-  <nav><button id="home" hidden>我的成绩</button><button id="settings" hidden>监控设置</button><button id="help">使用帮助</button></nav>
+  <div class="brand"><span class="logo" aria-hidden="true">农</span><span>成绩监控</span></div>
+  <nav aria-label="主导航">
+    <button id="navHome" hidden>成绩</button>
+    <button id="navSettings" hidden>设置</button>
+    <button id="navHelp">帮助</button>
+  </nav>
 </div></header>
+
 <main class="wrap" id="main" tabindex="-1">
-  <div id="offline" class="error" role="alert" hidden>无法连接本机程序，当前内容可能已过期。请重新启动程序。<button id="retry">重新连接</button></div>
-  <p id="loading" role="status">正在读取本机配置…</p>
-  <noscript>请开启 JavaScript，并通过本机程序打开。</noscript>
-  <section id="welcome" hidden>
-    <div class="letter">
-      <h1>有新成绩，<br>及时知道。</h1>
-      <p>定时查成绩，记录每次变化。<br>有更新时，可通过邮件提醒你。</p>
-      <svg class="art" viewBox="0 0 430 305" fill="none" aria-hidden="true">
-        <path d="M-8 156C120 241 61 59 7 118S207 264 336 94Q365 55 390 53" stroke="#9dbbff" stroke-width="2" stroke-dasharray="6 7"/>
-        <g transform="rotate(-10 210 158)">
-          <path fill="#1339b2" d="M82 120L191 32q16-11 31 0l110 88v146a12 12 0 01-12 12H94a12 12 0 01-12-12z"/>
-          <g class="note"><rect x="108" y="48" width="197" height="197" rx="9" fill="white"/>
-          <path stroke="#234cdb" stroke-width="10" d="M131 80h75"/><path stroke="#ccdaff" stroke-width="7" d="M131 109h125m-125 22h101m-101 22h125"/>
-          <circle cx="272" cy="76" r="30" fill="#ffca55"/><path d="M258 76l10 10 18-20" stroke="#122c70" stroke-width="6" stroke-linejoin="round"/></g>
-          <path fill="#a8c9ff" d="M82 120l125 84 125-84v146a12 12 0 01-12 12H94a12 12 0 01-12-12z"/>
-          <path fill="#79a2ff" d="M83 271l112-80q11-9 24 0l112 80q-2 7-12 7H94q-8 0-11-7"/>
-        </g>
-        <path fill="#ffcc61" d="M338 49l79-31-33 66-13-25z"/><path fill="#f38a36" d="M371 59l46-41-54 37-3 24z"/>
-        <path fill="#fff" d="M58 32q0 21 20 21-20 0-20 21 0-21-20-21 20 0 20-21m320 157q0 15 15 15-15 0-15 15 0-15-15-15 15 0 15-15"/>
-      </svg>
-    </div>
-    <div class="choices">
-      <h2>从哪里读取成绩？</h2>
-      <p>先试读，再决定是否开启监控。</p>
-      <button data-source="http"><svg viewBox="0 0 24 24"><path d="M2 9l10-6 10 6H2zm3 3v6m5-6v6m4-6v6m5-6v6M2 21h20"/></svg><span>连接教务网站<small>用本人账号定时查询学校成绩页</small></span></button>
-      <button data-source="csv"><svg viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3zM3 11h18"/></svg><span>选择本地 CSV<small>检查电脑上的成绩文件，不访问学校</small></span></button>
-      <button data-source="demo"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg><span>体验演示<small>用模拟成绩试一遍，不需要账号</small></span></button>
-    </div>
+  <div id="offline" class="alert error" role="alert" hidden>本机服务未连接。<button id="retry" class="link">重试</button></div>
+  <p id="loading" role="status" class="muted">正在读取…</p>
+  <noscript>请通过 start.bat 启动本机服务并开启 JavaScript。</noscript>
+
+  <section id="welcome" hidden class="hero">
+    <p class="eyebrow">中国农业大学 · 个人版</p>
+    <h1>有新成绩，<br>马上知道。</h1>
+    <p class="lead">填一次教务账号，定时替你查成绩。<br>出现更新时记录变化，还能发邮件提醒。</p>
+    <button id="startSetup" class="primary big">配置我的账号</button>
+    <p class="muted small">账号密码只保存在这台电脑上，不会上传。</p>
   </section>
+
   <section id="editor" hidden>
-    <button class="back" id="back">返回</button>
-    <h1 tabindex="-1" id="editTitle"></h1>
-    <nav id="groups"><button data-group="source">成绩来源</button><button data-group="schedule">检查频率</button><button data-group="mail">邮件通知</button></nav>
-    <div id="lock" class="warn" hidden><span></span> <button id="pause">暂停监控</button></div>
+    <div class="page-head">
+      <button id="back" class="link">← 返回</button>
+      <h1 tabindex="-1">监控设置</h1>
+      <p class="muted">只需填写本人教务账号。保存前会实际登录试读一次。</p>
+    </div>
+    <div id="lock" class="alert warn" hidden><span></span><button id="pause" class="link">暂停监控</button></div>
     <form id="form" novalidate autocomplete="off">
       <fieldset id="fields">
-        <section id="source">
-          <label id="switch">成绩来源<select name="source"><option value="http">教务网站</option><option value="csv">本地 CSV</option><option value="demo">演示数据</option></select></label>
-          <div id="csv">
-            <p>在教务系统导出 CSV。以后用新文件覆盖原文件，程序就能读到更新。</p>
-            <label for="path">成绩文件路径</label><div class="row"><input id="path" name="csv_path" placeholder="也可以粘贴完整路径"><button type="button" id="pick">浏览文件</button></div>
-            <small>至少包含「课程名称」和「成绩」两列，文件不超过 8 MB。</small>
-            <button type="button" class="link" id="sample">下载 CSV 模板</button>
+        <section class="card">
+          <h2>教务账号</h2>
+          <div class="pair">
+            <label>学号<input name="username" inputmode="numeric" placeholder="例如 2023…" autocapitalize="off"></label>
+            <label>密码<input name="password" type="password" autocomplete="new-password"></label>
           </div>
-          <div id="http">
-            <div id="session" hidden><label>本人已授权的会话 Cookie<input type="password" name="session_cookie" autocomplete="new-password"></label><small>仅保留在本次运行中，重启或过期后请重新填写。只会发往下方成绩单所在网站。</small><label class="check"><input type="checkbox" name="clear_session_cookie">清除当前会话</label></div>
-            <label>登录方式<select name="route"><option value="campus">教务直登（网址含 /jsxsd/）</option><option value="direct">教务直登（自填地址）</option><option value="cas">统一身份认证（标准 CAS）</option><option value="session">使用已有会话（高级）</option></select></label>
-            <small id="routeHelp"></small>
-            <div id="campus"><label>教务系统网址<input type="url" name="school" placeholder="粘贴学校教务网站的 HTTPS 链接"></label><small id="destination"></small><details><summary>核对自动生成的网址</summary><p id="endpoints"></p></details></div>
-            <label id="cas">统一认证网址<input type="url" name="cas_url" placeholder="https://…/cas/login?service=…"></label>
-            <label id="login"><span></span><input type="url" name="login_url" placeholder="https://"><small></small></label>
-            <label id="gradeAddress">成绩单网址<input type="url" name="grade_url" placeholder="https://"><small>打开能看到全部成绩的页面，复制网址。不要填教务首页或带临时票据的链接。</small></label>
-            <div id="account"><div class="pair"><label>学号或账号<input name="username" autocapitalize="off"></label><label>密码<input type="password" name="password" autocomplete="new-password"></label></div>
-              <small>仅在确认是学校的登录地址后验证。保存后密码以明文留在本机。</small>
-            </div>
-            <details id="advanced"><summary>代理与凭据管理</summary><label>代理地址（选填）<input name="proxy" placeholder="协议://主机:端口"></label>
-              <label class="check"><input type="checkbox" name="clear_password">清除本机保存的教务密码</label>
-              <button type="button" id="draft">仅保存并清除凭据</button>
-            </details>
+          <label>登录方式
+            <select name="route">
+              <option value="auto">自动识别（推荐）</option>
+              <option value="direct">教务系统直登</option>
+              <option value="cas">统一身份认证（CAS）</option>
+            </select>
+          </label>
+          <p class="muted small" id="credentialHint"></p>
+          <details>
+            <summary>网络与代理</summary>
+            <label>代理地址（选填）<input name="proxy" placeholder="socks5h://127.0.0.1:1080"></label>
+            <p class="muted small">校外访问可填学校 VPN 提供的本地代理；留空表示直连。</p>
+            <label class="check" id="clearPasswordRow" hidden><input type="checkbox" name="clear_password">清除本机保存的教务密码</label>
+          </details>
+        </section>
+
+        <section class="card">
+          <h2>检查频率</h2>
+          <div class="pair">
+            <label>每隔几分钟检查一次<input name="interval_minutes" type="number" min="1" max="1440" step="1" placeholder="15"></label>
+            <label>连续几次结果一致才确认<input name="confirm_rounds" type="number" min="1" max="10" step="1" placeholder="2"></label>
           </div>
-          <div id="demo"><p>演示使用模拟课程，不连接学校，也不发邮件。</p></div>
+          <p class="muted small">最短 1 分钟，建议 15 分钟以上。连续确认可避免成绩页未加载完整造成误报。</p>
+          <label class="check"><input type="checkbox" name="auto_start">打开程序后自动开始监控</label>
         </section>
-        <section id="schedule">
-          <label class="check"><input type="checkbox" name="auto_start">每次打开程序时自动监控</label>
-          <label>每隔多久检查一次？<div class="row"><input name="frequency" type="number" min="1" step="1"><select name="unit" aria-label="间隔单位"><option value="60">分钟</option><option value="1">秒</option></select></div></label>
-          <small>最短 1 分钟，最长 24 小时。请遵守学校的访问频率限制。</small>
-          <label>连续几次结果一致才确认变化？<input name="confirm_rounds" type="number" min="1" max="10"></label><small>建议 2 次，避免成绩页加载不完整造成误报。课程数大幅减少时至少确认 3 次。</small>
-        </section>
-        <section id="mail">
-          <label class="check"><input type="checkbox" name="mail_enabled">成绩变化时发邮件给我</label>
-          <p id="mailHint"></p>
+
+        <section class="card">
+          <h2>邮件通知</h2>
+          <label class="check"><input type="checkbox" name="mail_enabled">成绩变化时发邮件提醒</label>
           <div id="smtp">
-            <label>收件邮箱<input type="email" name="mail_to" placeholder="仅一个地址"></label>
-            <div class="pair"><label>发件账号<input name="smtp_username" placeholder="发件邮箱"></label><label>邮箱授权码<input type="password" name="smtp_password" autocomplete="new-password"></label></div>
-            <small>在发件邮箱的设置中开启 SMTP，获取授权码。保存后以明文留在本机。</small>
-            <div class="pair"><label>SMTP 服务器<input name="smtp_host" placeholder="由邮箱服务商提供"></label><label>端口<input name="smtp_port" type="number" min="1" max="65535"></label></div><small>465 使用 SSL，其他端口要求 STARTTLS。</small>
+            <div class="pair">
+              <label>收件邮箱<input name="mail_to" type="email" placeholder="only@example.com"></label>
+              <label>发件账号<input name="smtp_username" placeholder="name@qq.com"></label>
+            </div>
+            <div class="pair">
+              <label>邮箱授权码<input name="smtp_password" type="password" autocomplete="new-password"></label>
+              <label>SMTP 服务器<input name="smtp_host" placeholder="smtp.qq.com"></label>
+            </div>
+            <div class="pair">
+              <label>SMTP 端口<input name="smtp_port" type="number" min="1" max="65535" step="1"></label>
+              <label class="check"><input type="checkbox" name="clear_smtp_password">清除已保存的授权码</label>
+            </div>
+            <p class="muted small">QQ 邮箱：smtp.qq.com，端口 465，授权码在邮箱设置中获取。</p>
             <button type="button" id="testMail">发送测试邮件</button>
           </div>
-          <label class="check" id="clearMail"><input type="checkbox" name="clear_smtp_password">清除本机保存的授权码</label>
         </section>
       </fieldset>
-      <section id="preview" hidden><h2 id="verified"></h2><div id="examples"></div><p id="summary"></p><button class="link" type="button" id="revise">返回修改</button></section>
+
+      <section id="preview" class="card" hidden>
+        <h2 id="verified"></h2>
+        <div id="examples"></div>
+        <p id="summary" class="muted"></p>
+        <button type="button" id="revise" class="link">返回修改</button>
+      </section>
+
       <div id="feedback" role="alert" hidden></div>
-      <div class="actions"><button class="primary" id="submit">验证并预览</button><button type="button" id="once" hidden>只保存并检查一次</button></div>
+      <div class="actions">
+        <button type="submit" id="submit" class="primary big">验证并读取成绩</button>
+        <button type="button" id="saveOnly">仅保存</button>
+      </div>
+      <details id="privacy">
+        <summary>清空本机数据</summary>
+        <p class="muted small">删除账号配置、已存成绩、变化记录和归档文件，恢复为初始状态。</p>
+        <button type="button" id="erase" class="danger">清空并重新配置</button>
+      </details>
     </form>
-    <details id="privacy"><summary>本机数据</summary><p>清空账号、凭据、成绩、变化和待发邮件。不会删除原始 CSV 或已导出的文件。</p><button id="erase" type="button">清空并重新配置</button></details>
   </section>
+
   <section id="desk" hidden>
-    <div class="warn" id="simulation" hidden>演示数据，不是你的成绩。<button id="real">连接我的成绩</button></div>
     <section class="monitor">
-      <div><h1 tabindex="-1" id="state"></h1><p id="origin"></p></div>
-      <div class="actions"><button id="toggle"></button><button id="check">立即检查</button></div>
-      <div id="times"><span id="last"></span><span id="next"></span></div>
+      <div>
+        <p class="eyebrow" id="eyebrow">中国农业大学 · 个人成绩监控</p>
+        <h1 tabindex="-1" id="state"></h1>
+        <p id="origin" class="lead"></p>
+      </div>
+      <div class="monitor-actions">
+        <button id="toggle" class="primary big"></button>
+        <button id="check" class="big"></button>
+      </div>
+      <div id="times" class="muted"><span id="last"></span><span id="next"></span></div>
     </section>
     <div id="news" role="status"></div>
-    <div class="bar tabs"><nav><button id="scores" aria-pressed="true">成绩单</button><button id="updates" aria-pressed="false">变化记录</button></nav><a id="export" href="/api/export" download>导出全部 CSV</a></div>
-    <div id="records"><div class="filters"><input type="search" id="query" aria-label="搜索课程" placeholder="搜索课程名或编号"><select id="term" aria-label="筛选学期"></select></div>
-      <table><thead><tr><th>课程</th><th>学期</th><th>学分</th><th>成绩</th></tr></thead><tbody id="grades"></tbody></table><p id="empty"></p><button id="more">显示更多</button>
+
+    <div class="toolbar">
+      <div class="tabs" role="tablist" aria-label="成绩视图">
+        <button id="scores" aria-pressed="true">成绩单</button>
+        <button id="updates" aria-pressed="false">变化记录</button>
+      </div>
+      <a id="export" class="button" href="/api/export" download>下载 CSV</a>
     </div>
-    <section id="history" hidden></section>
+
+    <div id="records" class="card">
+      <div class="filters">
+        <input type="search" id="query" aria-label="搜索课程" placeholder="搜索课程名或编号">
+        <select id="term" aria-label="筛选学期"></select>
+      </div>
+      <table>
+        <thead><tr><th>课程</th><th>学期</th><th>学分</th><th>成绩</th></tr></thead>
+        <tbody id="grades"></tbody>
+      </table>
+      <p id="empty" class="muted"></p>
+      <button id="more" class="link" hidden></button>
+    </div>
+
+    <section id="history" class="card" hidden></section>
+
+    <section class="card">
+      <h2>成绩归档</h2>
+      <p class="muted small">每次检查成功后自动更新：成绩数据表、成绩页面，以及两份官方成绩单 PDF。</p>
+      <div id="artifacts" class="artifacts"></div>
+    </section>
   </section>
 </main>
-<dialog id="guide" aria-labelledby="how"><h2 id="how">使用帮助</h2>
-  <h3>想让程序自动查成绩？</h3><p>选择教务网站。需要学校允许自动查询，并提供兼容的登录入口和 HTML 成绩表。如果学校需要扫码、验证码或专用客户端，可以改用导出的 CSV。</p>
-  <h3>想先看看效果？</h3><p>选择「体验演示」。首次读取后点「立即检查」，按提示再检查，打开「变化记录」查看分数变化。</p>
-  <h3>为什么没有新消息？</h3><p>首次读取只保存当前成绩。之后默认每 15 分钟查询，连续两次出现同一变化才确认。需要邮件时，到「监控设置」开启邮件通知。</p>
-  <h3>能关闭浏览器吗？</h3><p>可以。请保持电脑唤醒、程序窗口运行。重启程序后需重新开启监控。</p><form method="dialog"><button class="primary">知道了</button></form>
+
+<dialog id="guide" aria-labelledby="how">
+  <h2 id="how">使用帮助</h2>
+  <h3>怎么开始？</h3>
+  <p>点击「配置我的账号」，填写中国农业大学学号和教务密码，验证并读取一次成绩即可。</p>
+  <h3>什么时候提醒？</h3>
+  <p>首次读取只建立基线。之后发现成绩变化，默认连续两次结果一致才确认，并记录到「变化记录」；开启邮件后会发送通知。</p>
+  <h3>电脑要一直开着吗？</h3>
+  <p>监控由本机程序运行，请保持电脑唤醒并让启动窗口开着。关闭网页不影响监控，关闭程序会停止监控。</p>
+  <h3>密码保存在哪里？</h3>
+  <p>只保存在本机 data 目录，不会上传或回显。可在设置中随时清空。</p>
+  <form method="dialog"><button class="primary big">知道了</button></form>
 </dialog>
-</body></html>
+</body>
+</html>

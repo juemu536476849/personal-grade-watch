@@ -1,15 +1,27 @@
-# 个人成绩监控 · 操作界面
+# 设计说明
 
-## Direction contract
+## 目标与范围
 
-THESIS：初次只选来源，有成绩后直接读表。用真正读到的课程预览确认设置，拒绝先展示空报表。
+本仓库是中国农业大学（强智教务）的**单人本机**成绩监控平台。主要抓取程序沿用旧版：`grade_watch/cau_client.py` 与 `grade_watch/adapters/jw_client.py` 负责直登/CAS、成绩与过程分解析、两份官方成绩单 PDF、CSV 与 HTML 归档；`engine.py` 负责周期性检查、确认与通知。重构只替换配置来源与界面：所有个人信息由使用者在本机填写，仓库内没有任何默认账号、邮箱或成绩。
 
-OWN-WORLD：校园信笺。白纸、墨蓝正文、钴蓝折纸、橙黄邮戳。桌面明亮环境以系统中文无衬线排版，标题 32–40px，表单 17px，动作至少 46px；错误附文字，动态可关闭。
+不包含的功能：多账号/多人监控、任意学校通用抓取、CSV/演示作为成绩来源、公网部署、验证码或越权查询。
 
-STORY：选择网站、文件或者体验演示，验证结果后再决定保存与监控。运行时按最新检查、变化和成绩组织；修改设置无需重新录入其他分组。
+## 数据流
 
-FIRST VIEWPORT：顶部标识与帮助，左侧蓝色信封插画和一句用途，右侧是可直接点选的来源清单。窄屏把信笺压成横幅，表单顺序不变。进入成绩页后蓝色区域收为监控状态条。
+1. `config.py` 校验并保存单人配置到 `data/config.json`（含明文密码与授权码；仅本机）。
+2. 页面「验证并读取成绩」调用 `POST /api/probe`，`setup.probe` 调用旧版适配器真实登录并试读，内存预览不改配置。
+3. 保存后 `engine` 定时（或手动）抓取；`fetch` 调用 `adapters.jw_client`，成功时写入 `data/output/` 四件套。
+4. `engine.observe` 以完整快照比较，连续确认后写入变化记录；首次成功只建立基线。
+5. 如开启邮件，变化摘要进入 `outbox`，由 `flush_outbox` 独立发送并重试，不阻塞成绩抓取。
 
-FORM：第三方向，校园信笺，seed:90dc64cb3e900b55。
+## 安全与隐私边界
 
-FINISH：unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+- 服务只监听 `127.0.0.1`；POST 需 `X-Grade-Watch: 1` 且同源，设置保存使用 `settings_revision` 防止旧页面覆盖。
+- 密码与授权码不在接口回显；支持 `GRADE_WATCH_PASSWORD` / `GRADE_WATCH_SMTP_PASSWORD` 环境凭据及 scope 绑定。
+- 修改账号或登录方式清空基线与待发通知；修改邮件身份清空待发队列但保留成绩。
+- `data/` 被 Git 忽略；页面「清空本机数据」可一键重置。
+- 真实教务凭据仅由使用者本机提供，测试使用模拟数据。
+
+## 前端
+
+`web/index.html` 仅三页：欢迎、设置、监控台。原生 ES 模块，无构建。字体与操作目标放大，主操作按钮整行显示；设置页折叠网络与代理、邮件；监控台显示状态、操作、成绩/变化切换与归档下载。响应式覆盖 320–1440px。

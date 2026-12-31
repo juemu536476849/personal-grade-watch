@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from .engine import Engine, export_csv
 from .lock import InstallationLock
+from .setup import FormError, capabilities, pick_csv, preview, probe, send_test_mail
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,8 +45,10 @@ def make_handler(engine, web_root):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def reply(self, data=None, error=None, status=200):
+        def reply(self, data=None, error=None, status=200, field=None):
             result = {'ok': error is None}
+            if field:
+                result['field'] = field
             result['data' if error is None else 'error'] = data if error is None else error
             self.respond(status, json.dumps(result, ensure_ascii=False).encode())
 
@@ -60,14 +63,18 @@ def make_handler(engine, web_root):
                 with engine.lock:
                     data = {**engine.settings.public(), 'settings_revision': settings_revision}
                 self.reply(data)
+            elif route == '/api/capabilities':
+                with engine.lock:
+                    cfg = engine.settings.effective()
+                self.reply(capabilities(cfg))
             elif route == '/api/export':
                 self.respond(200, export_csv(engine.status()['grades']), 'text/csv; charset=utf-8', True)
-            elif route in ('/', '/index.html', '/app.js', '/style.css'):
+            elif route in ('/', '/index.html', '/app.js', '/setup.js', '/dashboard.js', '/icons.svg', '/style.css'):
                 file = Path(web_root) / ('index.html' if route == '/' else route[1:])
                 if not file.is_file():
                     self.reply(error='页面文件未安装', status=404)
                     return
-                mime = 'text/html' if file.suffix == '.html' else 'text/javascript' if file.suffix == '.js' else 'text/css'
+                mime = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml'}[file.suffix]
                 self.respond(200, file.read_bytes(), mime + '; charset=utf-8')
             else:
                 self.reply(error='页面不存在', status=404)
@@ -89,33 +96,58 @@ def make_handler(engine, web_root):
                 if not isinstance(payload, dict):
                     raise ValueError('请求需为 JSON 对象')
                 route = urlsplit(self.path).path
-                if route != '/api/settings' and payload:
+                form_routes = ('/api/settings', '/api/probe', '/api/test-mail')
+                if route not in form_routes and payload:
                     raise ValueError('该操作不接受额外参数')
                 if self.server.closing.is_set():
                     self.reply(error='程序正在关闭，操作未开始', status=503)
                     return
                 actions = {'/api/check': engine.request_check, '/api/start': engine.start, '/api/stop': engine.stop}
-                if route == '/api/settings':
+                if route in form_routes:
+                    testing = route != '/api/settings'
                     with engine.lock:
                         expected = payload.pop('settings_revision', settings_revision)
                         if not isinstance(expected, str):
-                            raise ValueError('无效的设置版本')
+                            raise FormError('settings_revision', '无效的设置版本，请刷新页面')
                         if expected != settings_revision:
-                            raise RuntimeError('设置已在另一页面更新，请重新打开设置后再修改。')
-                        data = engine.update_settings(payload)
-                        settings_revision = uuid4().hex
-                        data = {**data, 'settings_revision': settings_revision}
+                            raise FormError('settings_revision', '设置已在另一页面更新，请重新打开设置后再修改。', 409)
+                        if engine.running or engine.busy:
+                            raise FormError('source', '请先停止监控，等待检查或试读结束后再操作', 409)
+                        cfg = preview(engine.settings, payload)
+                        if testing:
+                            engine.busy = True
+                        else:
+                            data = engine.update_settings(payload)
+                            settings_revision = uuid4().hex
+                            data = {**data, 'settings_revision': settings_revision}
+                    if testing:
+                        try:
+                            data = probe(engine, cfg) if route == '/api/probe' else send_test_mail(cfg)
+                        finally:
+                            with engine.lock:
+                                engine.busy = False
                     self.reply(data)
+                elif route == '/api/pick-csv':
+                    if self.client_address[0] != '127.0.0.1' or self.headers.get('Origin') is None:
+                        raise FormError('csv_path', '仅允许本机同源页面选择文件', 403)
+                    self.reply(pick_csv())
                 elif route in actions:
                     self.reply(actions[route]())
+                elif route == '/api/reset':
+                    with engine.lock:
+                        data = engine.reset()
+                        settings_revision = uuid4().hex
+                    self.reply({**data, 'settings_revision': settings_revision})
                 else:
                     self.reply(error='接口不存在', status=404)
-            except (ValueError, UnicodeError):
-                self.reply(error='配置或请求格式不正确，请检查填写内容', status=400)
-            except RuntimeError as exc:
-                self.reply(error=str(exc), status=409)
+            except FormError as exc:
+                self.reply(error=str(exc), field=exc.field, status=exc.status)
+            except (ValueError, RecursionError):
+                self.reply(error='请求格式不正确，请检查 JSON 或先配置成绩来源', field='source', status=400)
+            except RuntimeError:
+                self.reply(error='当前无法操作，请等待检查结束或重启后检查数据目录', field='source', status=409)
             except Exception:
-                self.reply(error='操作失败，请检查本机数据目录权限', status=500)
+                self.reply(error='操作失败，请检查本机数据目录权限', field='source', status=500)
 
     return Handler
 
@@ -171,7 +203,7 @@ def main(argv=None):
     if hasattr(signal, 'SIGTERM'):
         signal.signal(signal.SIGTERM, shutdown)
     try:
-        if args.start and not shutdown_requested:
+        if not shutdown_requested and (args.start or (engine.settings.values.get('auto_start') and engine.configured())):
             try:
                 engine.start()
             except ValueError:

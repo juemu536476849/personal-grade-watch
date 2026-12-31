@@ -11,11 +11,13 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from .config import Settings, atomic_json, https_origin
+from .config import DEFAULTS, Settings, atomic_json
+from .sources import configured, demo_rows, failure_message, read_csv, source_label
 
 FIELDS = ('term', 'code', 'name', 'score', 'credits')
 ALIASES = {'学期': 'term', '学年学期': 'term', '开课学期': 'term', '课程编号': 'code', '课程代码': 'code',
-           '课程名称': 'name', '课程名': 'name', '成绩': 'score', '总评成绩': 'score', '总评': 'score', '学分': 'credits'}
+           '课程号': 'code', '课程名称': 'name', '课程名': 'name', '成绩': 'score', '总成绩': 'score',
+           '总评成绩': 'score', '总评': 'score', '学分': 'credits'}
 
 
 def now():
@@ -46,13 +48,6 @@ def normalize(rows):
 
 def digest(rows):
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-
-
-def read_csv(path):
-    path = Path(path).expanduser()
-    if path.suffix.lower() != '.csv' or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
-        raise ValueError('请选择存在且小于 8 MB 的 CSV 文件')
-    return list(csv.DictReader(io.StringIO(path.read_text(encoding='utf-8-sig'))))
 
 
 def export_csv(rows):
@@ -117,8 +112,8 @@ class Engine:
         self._shutdown = False
         self._storage_failed = False
         # Unfinished observations never survive restart as consecutive checks.
-        self.pending = None
-        self.pending_count = 0
+        self._reset_pending()
+        self.last_attempt = self.state.get('last_checked')
         self.running = self.busy = False
         self.next_check = None
         self.last_error = self.notification_error = ''
@@ -129,16 +124,12 @@ class Engine:
         self.fetcher, self.notifier = fetcher, notifier or send_mail
 
     def configured(self):
-        cfg = self.settings.effective()
-        if cfg['source'] == 'demo':
-            return True
-        if cfg['source'] == 'csv':
-            return bool(cfg['csv_path'])
-        if cfg['route'] == 'session':
-            return bool(cfg['grade_url'] and cfg['_session_cookie'] and cfg['_session_origin']
-                        and https_origin(cfg['grade_url']) == cfg['_session_origin'])
-        endpoint = 'login_url' if cfg['route'] == 'direct' else 'cas_url'
-        return all(cfg[k] for k in ('grade_url', endpoint, 'username', 'password'))
+        return configured(self.settings.effective())
+
+    def _reset_pending(self):
+        self.pending = None
+        self.pending_count = 0
+        self.pending_required = self.settings.values['confirm_rounds']
 
     def identity(self, cfg):
         # Do not share baseline across sources or accounts.
@@ -187,6 +178,7 @@ class Engine:
             if self._shutdown or self._storage_failed:
                 raise RuntimeError('服务正在关闭或存储恢复失败，请重启后检查数据目录')
             previous = self.settings.values.copy()
+            previous_session = self.settings._session
             previous_state = deepcopy(self.state)
             existed = self.settings.path.exists()
             errors = self.last_error, self.notification_error
@@ -205,28 +197,57 @@ class Engine:
                 self.save()
             except Exception:
                 self.settings.values = previous
+                self.settings._session = previous_session
                 self.state = previous_state
                 self.last_error, self.notification_error = errors
                 try:
                     if existed:
-                        atomic_json(self.settings.path, previous)
+                        self.settings._persist(previous, previous_session)
                     else:
                         self.settings.path.unlink(missing_ok=True)
                 except Exception:
                     self._storage_failed = True
                     self.stop_event.set()
                 raise
-            self.pending, self.pending_count = None, 0
+            self._reset_pending()
+            if identity != previous_state['identity']:
+                self.last_attempt = None
             return result
+
+    def reset(self):
+        """Wipe this installation's settings and grades after an explicit user request."""
+        with self.lock:
+            if self.running or self.busy:
+                raise RuntimeError('请先停止监控，等待检查结束后再清空')
+            previous_values = self.settings.values.copy()
+            previous_session = self.settings._session
+            try:
+                self.settings.values = dict(DEFAULTS)
+                self.settings._session = type(previous_session)()
+                self.state = self.empty_state(self.identity(self.settings.effective()))
+                self.settings.path.unlink(missing_ok=True)
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                self.settings.values, self.settings._session = previous_values, previous_session
+                raise RuntimeError('无法清除本机数据，请检查数据目录权限')
+            self.last_error = self.notification_error = ''
+            self.last_attempt = None
+            self._reset_pending()
+            return self.settings.public()
 
     def status(self):
         with self.lock:
-            return json.loads(json.dumps(dict(running=self.running, busy=self.busy, source=self.settings.values['source'],
-                configured=self.configured(), last_checked=self.state.get('last_checked'), next_check=self.next_check,
-                last_error=self.last_error, baseline_ready=bool(self.state['grades']), grades=self.state['grades'],
-                changes=list(reversed(self.state['changes'][-100:])), interval_seconds=self.settings.values['interval_seconds'],
-                confirm_rounds=self.settings.values['confirm_rounds'], notification=dict(enabled=self.settings.values['mail_enabled'],
-                pending=len(self.state['outbox']), last_error=self.notification_error))))
+            cfg = self.settings.values
+            return dict(
+                running=self.running, busy=self.busy, source=cfg['source'], source_label=source_label(cfg),
+                configured=self.configured(), last_checked=self.state.get('last_checked'),
+                last_attempt=self.last_attempt, next_check=self.next_check, last_error=self.last_error,
+                baseline_ready=bool(self.state['grades']), grades=deepcopy(self.state['grades']),
+                changes=deepcopy(self.state['changes'][:-101:-1]), interval_seconds=cfg['interval_seconds'],
+                confirm_rounds=cfg['confirm_rounds'], pending_count=self.pending_count,
+                pending_required=self.pending_required,
+                notification=dict(enabled=cfg['mail_enabled'], pending=len(self.state['outbox']),
+                                  last_error=self.notification_error))
 
     def fetch(self, cfg):
         if self.fetcher:
@@ -235,25 +256,22 @@ class Engine:
             path = Path(cfg['csv_path']).expanduser()
             return read_csv(path if path.is_absolute() else self.root / path)
         if cfg['source'] == 'demo':
-            return [dict(term='演示学期', code='DEMO-01', name='示例课程（非真实成绩）', score='85', credits='2')]
+            return demo_rows(updated=self.settings.values['source'] == 'demo' and bool(self.state['grades']))
         from .adapters import fetch
         return fetch(cfg)
 
     def observe(self, rows, cfg):
         rows = normalize(rows)
         old = self.state['grades']
-        if not old:
+        if not old or rows == old:
             self.state['grades'] = rows
-            self.pending, self.pending_count = None, 0
-            return
-        if rows == old:
-            self.pending, self.pending_count = None, 0
+            self._reset_pending()
             return
         fingerprint = digest(rows)
         self.pending_count = self.pending_count + 1 if self.pending == fingerprint else 1
         self.pending = fingerprint
-        required = max(cfg['confirm_rounds'], 3 if len(rows) < len(old) * .7 else 1)
-        if self.pending_count < required:
+        self.pending_required = max(cfg['confirm_rounds'], 3 if len(rows) < len(old) * .7 else 1)
+        if self.pending_count < self.pending_required:
             return
         changes = diff(old, rows)
         stamp = now()
@@ -263,7 +281,7 @@ class Engine:
         self.state['changes'] = (self.state['changes'] + changes)[-500:]
         if cfg['mail_enabled'] and cfg['source'] != 'demo':
             self.state['outbox'].append({'id': stamp, 'changes': changes})
-        self.pending, self.pending_count = None, 0
+        self._reset_pending()
 
     def flush_outbox(self, cfg):
         if not cfg['mail_enabled'] or cfg['source'] == 'demo':
@@ -297,6 +315,7 @@ class Engine:
         if not self.configured():
             raise ValueError('请先在设置中配置一个成绩来源')
         self.busy = True
+        self.last_attempt = now()
         return self.settings.effective()
 
     def check(self):
@@ -305,24 +324,33 @@ class Engine:
         self.run_check(cfg)
         return self.status()
 
+    def _record_snapshot(self, rows, cfg):
+        with self.lock:
+            old_state = deepcopy(self.state)
+            try:
+                self.observe(rows, cfg)
+                self.state['last_checked'] = now()
+                self.save()
+            except Exception:
+                self.state = old_state
+                raise
+            self.last_error = ''
+
     def run_check(self, cfg):
         try:
+            fetched = False
             try:
                 rows = self.fetch(cfg)
+                fetched = True
+                self._record_snapshot(rows, cfg)
+            except Exception as exc:
                 with self.lock:
-                    old_state = deepcopy(self.state)
-                    try:
-                        self.observe(rows, cfg)
-                        self.state['last_checked'] = now()
-                        self.save()
-                    except Exception:
-                        self.state = old_state
-                        raise
-                    self.last_error = ''
-            except Exception:
-                with self.lock:
-                    self.pending, self.pending_count = None, 0
-                    self.last_error = '检查失败，请确认来源、登录状态与网络；原成绩已保留'
+                    self._reset_pending()
+                    if fetched and isinstance(exc, OSError):
+                        reason = '无法保存检查结果，请检查本机存储空间和数据目录权限'
+                    else:
+                        reason = failure_message(exc, cfg['source'])
+                    self.last_error = f'检查失败：{reason}；原成绩已保留'
             # A delivery retry is independent of this round's fetch outcome.
             self.flush_outbox(cfg)
         finally:

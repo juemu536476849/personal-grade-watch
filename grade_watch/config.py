@@ -3,10 +3,11 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 DEFAULTS = dict(source='csv', csv_path='', grade_url='', login_url='', cas_url='', route='direct',
-                username='', password='', proxy='', interval_seconds=900, confirm_rounds=2,
+                username='', password='', proxy='', interval_seconds=900, confirm_rounds=2, auto_start=False,
                 mail_enabled=False, smtp_host='', smtp_port=465, smtp_username='', smtp_password='', mail_to='')
 SECRET_KEYS = ('password', 'smtp_password')
 
@@ -63,6 +64,8 @@ def validate(values):
     for key, low, high in [('interval_seconds', 60, 86400), ('confirm_rounds', 1, 10), ('smtp_port', 1, 65535)]:
         if type(cfg[key]) is not int or not low <= cfg[key] <= high:
             raise ValueError(f'{key} 需为 {low}–{high} 之间的整数')
+    if type(cfg['auto_start']) is not bool:
+        raise ValueError('自动监控开关需为布尔值')
     if type(cfg['mail_enabled']) is not bool:
         raise ValueError('邮件开关需为布尔值')
     for key in ('grade_url', 'login_url', 'cas_url'):
@@ -87,52 +90,107 @@ def validate(values):
     return cfg
 
 
+class _Session(NamedTuple):
+    cookie: str = ''
+    origin: str = ''
+    ignore_env: bool = True
+
+
 class Settings:
     def __init__(self, root):
         self.path = Path(root) / 'data' / 'config.json'
-        self.values = validate(json.loads(self.path.read_text('utf-8'))) if self.path.exists() else DEFAULTS.copy()
+        stored = json.loads(self.path.read_text('utf-8')) if self.path.exists() else {}
+        if not isinstance(stored, dict):
+            raise ValueError('本机配置格式损坏')
+        ignore_env = stored.pop('_ignore_env_session', False)
+        if type(ignore_env) is not bool:
+            raise ValueError('本机会话设置格式损坏')
+        self.values = validate(stored)
         self._environment = {key: os.environ.get('GRADE_WATCH_' + key.upper()) for key in SECRET_KEYS}
         self._scopes = {key: credential_scope(self.values, key) for key in SECRET_KEYS}
         self._expected = {key: os.environ.get('GRADE_WATCH_' + key.upper() + '_ORIGIN', '') for key in SECRET_KEYS}
-        self._cookie = os.environ.get('GRADE_WATCH_COOKIE', '')
-        self._cookie_origin = os.environ.get('GRADE_WATCH_COOKIE_ORIGIN', '')
-        if self._cookie_origin:
-            origin_parts = urlsplit(self._cookie_origin)
+        if ignore_env:
+            self._session = _Session()
+            return
+        origin = os.environ.get('GRADE_WATCH_COOKIE_ORIGIN', '')
+        if origin:
+            origin_parts = urlsplit(origin)
             if origin_parts.path not in ('', '/') or origin_parts.query or origin_parts.fragment:
                 raise ValueError('会话来源必须为不含路径和查询的 HTTPS origin')
-            self._cookie_origin = https_origin(self._cookie_origin)
+            origin = https_origin(origin)
+        # One in-memory slot: replacing or clearing it cannot uncover an old cookie.
+        self._session = _Session(os.environ.get('GRADE_WATCH_COOKIE', ''), origin, ignore_env=False)
+
+    def _from_env(self, values, key):
+        if self._environment[key] is None:
+            return False
+        scope = credential_scope(values, key)
+        expected = self._expected[key]
+        if not expected:
+            return scope == self._scopes[key]
+        if scope[1:] != self._scopes[key][1:]:
+            return False
+        if key == 'smtp_password':
+            return expected.lower() == scope[0]
+        return bool(scope[0]) and https_origin(expected) == scope[0]
 
     def public(self):
         result = self.values.copy()
         effective = self.effective()
         for key in SECRET_KEYS:
             result['has_' + key] = bool(effective[key])
+            result[key + '_from_env'] = self._from_env(self.values, key)
             result[key] = ''
+        result['has_session_cookie'] = bool(effective['_session_cookie'])
         return result
 
     def effective(self):
-        result = self.values.copy()
+        return self._effective(self.values, self._session)
+
+    def _effective(self, values, session):
+        result = values.copy()
         for key in SECRET_KEYS:
-            env = self._environment[key]
-            scope = credential_scope(result, key)
-            permitted = scope == self._scopes[key]
-            expected = self._expected[key]
-            if expected:
-                permitted = (expected.lower() == result['smtp_host'].lower() and scope[1:] == self._scopes[key][1:] if key == 'smtp_password'
-                             else bool(scope[0]) and https_origin(expected) == scope[0] and scope[1:] == self._scopes[key][1:])
-            if env is not None and permitted:
-                result[key] = env
-        result['_session_cookie'] = self._cookie
-        result['_session_origin'] = self._cookie_origin
+            if self._from_env(values, key):
+                result[key] = self._environment[key]
+        result['_session_cookie'], result['_session_origin'] = session.cookie, session.origin
         return result
 
-    def update(self, incoming):
+    def preview(self, incoming):
+        """Resolve secrets for an internal probe only; never serialize this result."""
+        return self._effective(*self._candidate(incoming))
+
+    def _next_session(self, values, cookie, clear):
+        if type(clear) is not bool or not isinstance(cookie, str):
+            raise ValueError('会话设置格式不正确')
+        if clear:
+            return _Session()
+        selected = values['source'] == 'http' and values['route'] == 'session'
+        if cookie:
+            if not selected or not values['grade_url']:
+                raise ValueError('请先选择授权会话并填写成绩页地址')
+            if not cookie.strip() or len(cookie) > 16384 or any(not 32 <= ord(c) <= 126 for c in cookie):
+                raise ValueError('请填写有效的单行会话 Cookie')
+            return _Session(cookie.strip(), https_origin(values['grade_url']))
+        if not selected:
+            if self.values['source'] == 'http' and self.values['route'] == 'session':
+                return _Session()
+        elif self._session.cookie and (not values['grade_url'] or https_origin(values['grade_url']) != self._session.origin):
+            raise ValueError('会话来源不一致，请重新填写会话或明确清除')
+        return self._session
+
+    def _candidate(self, incoming):
+        if not isinstance(incoming, dict):
+            raise ValueError('配置必须是对象')
         incoming = incoming.copy()
+        cookie = incoming.pop('session_cookie', '')
+        clear_cookie = incoming.pop('clear_session_cookie', False)
+        incoming.pop('has_session_cookie', None)
         previous_effective = self.effective()
         cleared = set()
         for key in SECRET_KEYS:
             clear = incoming.pop('clear_' + key, False)
             incoming.pop('has_' + key, None)
+            incoming.pop(key + '_from_env', None)
             if type(clear) is not bool:
                 raise ValueError('清除密码开关需为布尔值')
             if clear:
@@ -143,8 +201,20 @@ class Settings:
         values = validate({**self.values, **incoming})
         for key in SECRET_KEYS:
             if credential_scope(values, key) != credential_scope(self.values, key):
-                if previous_effective[key] and not incoming.get(key) and key not in cleared:
+                if (self.values[key] or previous_effective[key]) and not incoming.get(key) and key not in cleared:
                     raise ValueError('凭据作用域已变化，请重新输入密码或明确清除旧密码')
-        atomic_json(self.path, values)
-        self.values = values
+        return values, self._next_session(values, cookie, clear_cookie)
+
+    def _persist(self, values, session):
+        # Remember the opt-out across restarts, never the cookie or its binding.
+        stored = values.copy()
+        if session.ignore_env:
+            stored['_ignore_env_session'] = True
+        atomic_json(self.path, stored)
+
+    def update(self, incoming):
+        values, session = self._candidate(incoming)
+        self._effective(values, session)  # Validate environment scopes before writing.
+        self._persist(values, session)
+        self.values, self._session = values, session
         return self.public()

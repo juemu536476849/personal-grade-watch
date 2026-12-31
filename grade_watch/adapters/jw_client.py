@@ -8,6 +8,8 @@ import base64
 from contextlib import ExitStack
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+from ._builtin import BuiltinError, BuiltinSession, parse_html
+
 _REDIRECTS = {301, 302, 303, 307, 308}
 _COLUMNS = {
     "term": {"开课学期", "学年学期", "学期", "term"},
@@ -19,7 +21,10 @@ _COLUMNS = {
 
 
 def _soup(html: str):
-    from bs4 import BeautifulSoup
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        return parse_html(html)
 
     return BeautifulSoup(html, "html.parser")
 
@@ -158,11 +163,13 @@ def _proxy_url(value: str) -> str:
 
 
 def _session(proxy: str):
-    from curl_cffi.requests import Session
+    try:
+        from curl_cffi.requests import Session
+        from curl_cffi import CurlOpt
+    except ImportError:
+        return BuiltinSession(proxy)
 
     # 空代理时显式设置 CURLOPT_PROXY=""，不继承宿主的 HTTP(S)_PROXY。
-    from curl_cffi import CurlOpt
-
     return Session(proxy=proxy or None, trust_env=False, verify=True,
                    curl_options={CurlOpt.PROXY: b""} if not proxy else None)
 
@@ -182,8 +189,8 @@ class _Transport:
             return self._sessions[origin].request(
                 method, url, timeout=20, allow_redirects=False, **kwargs,
             )
-        except ImportError:
-            raise RuntimeError("HTTP 适配器缺少 curl_cffi，请安装项目依赖") from None
+        except BuiltinError:
+            raise
         except Exception:
             # 底层异常可能包含用户配置的地址、票据或代理信息。
             raise RuntimeError("HTTPS 请求失败，请检查网络、代理或证书配置") from None
@@ -346,14 +353,11 @@ def fetch_http(config: dict) -> list[dict[str, str]]:
         else:
             cas_url, service = _cas_service(config, _configured_url(config, "cas_url"), grade_origin)
 
-    try:
-        with ExitStack() as stack:
-            transport = _Transport(stack, proxy)
-            if route == "direct":
-                _direct(transport, login_url, grade_origin, username, password)
-            elif route == "cas":
-                _cas(transport, cas_url, service, grade_origin, username, password)
-            response, _ = transport.get(grade_url, {grade_origin}, cookie=cookie)
-            return parse_grades(response.text)
-    except ImportError:
-        raise RuntimeError("HTTP 适配器缺少 beautifulsoup4，请安装项目依赖") from None
+    with ExitStack() as stack:
+        transport = _Transport(stack, proxy)
+        if route == "direct":
+            _direct(transport, login_url, grade_origin, username, password)
+        elif route == "cas":
+            _cas(transport, cas_url, service, grade_origin, username, password)
+        response, _ = transport.get(grade_url, {grade_origin}, cookie=cookie)
+        return parse_grades(response.text)

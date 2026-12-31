@@ -36,7 +36,7 @@ class OfflineCase(unittest.TestCase):
         self.root.mkdir()
         self.addCleanup(shutil.rmtree, self.root)
         env = {k: v for k, v in os.environ.items()
-               if k not in ('GRADE_WATCH_PASSWORD', 'GRADE_WATCH_SMTP_PASSWORD')}
+               if not k.startswith('GRADE_WATCH_')}
         self.enterContext(patch.dict(os.environ, env, clear=True))
         for name in ('SMTP', 'SMTP_SSL'):
             blocked = self.enterContext(patch.object(smtplib, name, side_effect=AssertionError('禁止真实 SMTP')))
@@ -44,6 +44,84 @@ class OfflineCase(unittest.TestCase):
 
 
 class SettingsTests(OfflineCase):
+    def test_preview_is_read_only_and_enforces_update_scope(self):
+        settings = Settings(self.root)
+        payload = dict(source='http', login_url='https://one.invalid/login', username='fixture',
+                       password=SCHOOL_SECRET, **MAIL)
+        with patch('grade_watch.config.atomic_json') as write:
+            preview = settings.preview(payload)
+            write.assert_not_called()
+        self.assertFalse(settings.path.exists())
+        self.assertEqual(settings.values['source'], 'csv')
+        settings.update(payload)
+        self.assertEqual(preview, settings.effective())
+        saved = settings.path.read_bytes()
+        for bad in (None, {'_session_cookie': 'x'}, {'interval_seconds': 0},
+                    {'username': 'other', 'password': ''}, {'smtp_host': 'other.invalid'}):
+            with self.assertRaises(ValueError):
+                settings.preview(bad)
+        self.assertEqual(settings.preview({'password': ''}), preview)
+        self.assertEqual(settings.preview({'clear_password': True})['password'], '')
+        self.assertEqual(settings.effective(), preview)
+        self.assertEqual(settings.path.read_bytes(), saved)
+
+    def test_preview_cannot_move_environment_or_masked_stored_password(self):
+        Settings(self.root).update(dict(login_url='https://one.invalid', password='local-secret'))
+        for secret in ('', SCHOOL_SECRET):
+            with patch.dict(os.environ, GRADE_WATCH_PASSWORD=secret):
+                settings = Settings(self.root)
+            self.assertEqual(settings.preview({})['password'], secret)
+            with self.assertRaises(ValueError):
+                settings.preview({'login_url': 'https://two.invalid'})
+            self.assertEqual(settings.preview({'login_url': 'https://two.invalid', 'clear_password': True})['password'], '')
+
+    def test_auto_start_and_secret_origin_flags(self):
+        with patch.dict(os.environ, GRADE_WATCH_PASSWORD=SCHOOL_SECRET):
+            settings = Settings(self.root)
+        form = settings.public()
+        self.assertTrue(form['password_from_env'])
+        self.assertFalse(form['smtp_password_from_env'])
+        self.assertFalse(form['auto_start'])
+        settings.update({**form, 'auto_start': True})
+        self.assertTrue(Settings(self.root).public()['auto_start'])
+        with self.assertRaises(ValueError):
+            settings.preview({'auto_start': 1})
+
+    def test_session_preview_scope_clear_and_switch_do_not_restore_environment(self):
+        cfg = dict(source='http', route='session', grade_url='https://one.invalid/g')
+        with patch.dict(os.environ, GRADE_WATCH_COOKIE='old-cookie', GRADE_WATCH_COOKIE_ORIGIN='https://one.invalid'):
+            settings = Settings(self.root)
+        form = dict(cfg, session_cookie='sid=memory-only')
+        for bad in (123, ' ', 'sid=a\nspoof', 'sid=汉字', 'a' * 16385):
+            with self.assertRaises(ValueError):
+                settings.preview(dict(form, session_cookie=bad))
+        preview = settings.preview(form)
+        self.assertEqual(preview['_session_origin'], 'https://one.invalid')
+        self.assertEqual(settings.effective()['_session_cookie'], 'old-cookie')
+        self.assertFalse(settings.path.exists())
+        public = settings.update(form)
+        self.assertTrue(public['has_session_cookie'])
+        self.assertNotIn('session_cookie', public)
+        self.assertNotIn('memory-only', settings.path.read_text('utf-8'))
+        with patch.dict(os.environ, GRADE_WATCH_COOKIE='old-cookie', GRADE_WATCH_COOKIE_ORIGIN='https://one.invalid'):
+            restarted = Settings(self.root)
+            self.assertFalse(restarted.public()['has_session_cookie'])
+            self.assertTrue(restarted.update({'session_cookie': 'sid=replaced'})['has_session_cookie'])
+            self.assertFalse(restarted.update({'source': 'csv', 'csv_path': 'fixture.csv'})['has_session_cookie'])
+            restarted = Settings(self.root)
+            self.assertFalse(restarted.update(cfg)['has_session_cookie'])
+        self.assertEqual(settings.preview(public), preview)
+        self.assertEqual(settings.preview({'session_cookie': '', 'grade_url': 'https://ONE.invalid:443/list'})['_session_cookie'], 'sid=memory-only')
+        for operation in (settings.preview, settings.update):
+            with self.assertRaises(ValueError):
+                operation({'grade_url': 'https://two.invalid/list'})
+        self.assertFalse(settings.preview({'clear_session_cookie': True})['_session_cookie'])
+        self.assertEqual(settings.effective(), preview)
+        for patch_cfg in ({'clear_session_cookie': True}, {'route': 'direct'}, {'source': 'demo'}):
+            settings.update(form)
+            self.assertFalse(settings.update(patch_cfg)['has_session_cookie'])
+            self.assertFalse(settings.update(cfg)['has_session_cookie'])
+
     def test_validate_rejects_unknown_and_invalid_fields(self):
         invalid = [
             {'accounts': []}, {'user': 'anonymous'}, {'grade_url': 5}, {'csv_path': 'a\x00b'},
@@ -203,14 +281,59 @@ class EngineTests(OfflineCase):
             self.assertEqual(engine.pending_count, 0)
         notifier.assert_not_called()
 
+    def test_csv_encodings_and_safe_read_failure(self):
+        path = self.root / 'private-synthetic.csv'
+        engine = Engine(self.root)
+        engine.update_settings(dict(csv_path=path.name))
+        self.assertIsNone(engine.status()['last_attempt'])
+        for encoding in ('gb18030', 'utf-8-sig', 'utf-8'):
+            path.write_bytes('课程名称,成绩\r\n离散数学,优秀\r\n'.encode(encoding))
+            status = engine.check()
+            self.assertEqual(status['grades'][0]['name'], '离散数学')
+            self.assertEqual(status['changes'], [])
+        path.write_bytes(b'\xff')
+        failed = engine.check()
+        self.assertIn('编码', failed['last_error'])
+        self.assertEqual(failed['last_checked'], status['last_checked'])
+        path.unlink()
+        failed = engine.check()
+        self.assertIn('路径', failed['last_error'])
+        self.assertTrue(failed['last_attempt'])
+        self.assertEqual(failed['grades'], status['grades'])
+        self.assertNotIn(path.name, json.dumps(failed))
+        engine.update_settings(dict(source='demo'))
+        self.assertIsNone(engine.status()['last_attempt'])
+
+    def test_configuration_completeness_and_safe_feedback(self):
+        engine = Engine(self.root, fetcher=Mock(side_effect=TimeoutError(SCHOOL_SECRET)))
+        engine.update_settings(dict(csv_path='file.xlsx'))
+        self.assertFalse(engine.configured())
+        engine.update_settings(dict(source='http', route='cas', grade_url='https://grades.invalid/list',
+                                    cas_url='https://cas.invalid/login', username='private-user', password='  '))
+        self.assertFalse(engine.configured())
+        engine.update_settings(dict(password=SCHOOL_SECRET))
+        self.assertFalse(engine.configured())
+        engine.update_settings(dict(login_url='https://other.invalid/service'))
+        self.assertFalse(engine.configured())
+        engine.update_settings(dict(login_url='https://grades.invalid/service'))
+        self.assertTrue(engine.configured())
+        status = engine.check()
+        self.assertIn('网络', status['last_error'])
+        self.assertIn('CAS', status['source_label'])
+        for value in ('private-user', '.invalid', SCHOOL_SECRET.strip()):
+            self.assertNotIn(value, json.dumps(status))
+
     def test_sharp_row_count_drop_confirms_deletions_only_on_third_round(self):
         old = [row(code) for code in 'ABCD']
         reduced = old[:2]
         engine, _, notifier = self.new_engine([old, reduced, reduced, reduced], confirm_rounds=2)
         self.assert_unchanged(engine.check(), old)
-        self.assert_unchanged(engine.check(), old)
-        self.assert_unchanged(engine.check(), old)
+        for count in (1, 2):
+            status = engine.check()
+            self.assert_unchanged(status, old)
+            self.assertEqual((status['pending_count'], status['pending_required']), (count, 3))
         status = engine.check()
+        self.assertEqual((status['pending_count'], status['pending_required']), (0, 2))
         self.assertEqual(status['grades'], reduced)
         self.assertCountEqual([c['before'] for c in status['changes']], old[2:])
         self.assertTrue(all(c['kind'] == 'removed' and c['after'] is None for c in status['changes']))
@@ -321,9 +444,18 @@ class EngineTests(OfflineCase):
         engine.update_settings({'source': 'demo'})
         status = engine.check()
         self.assertEqual(status['source'], 'demo')
-        grade, = status['grades']
+        grade = status['grades'][0]
         self.assertIn('非真实成绩', grade['name'])
-        self.assertTrue(grade['code'].startswith('DEMO-'))
+        self.assertEqual(grade['code'], 'DEMO-01')
+        self.assertGreaterEqual(len({r['name'] for r in status['grades']}), 5)
+        self.assertTrue(all(r['code'].startswith('DEMO-') for r in status['grades']))
+        self.assertEqual(status['changes'], [])
+        self.assertEqual(engine.check()['pending_count'], 1)
+        updated = engine.check()
+        change, = updated['changes']
+        self.assertEqual(change['kind'], 'updated')
+        self.assertNotEqual(change['before']['score'], change['after']['score'])
+        self.assertEqual(Engine(self.root).check()['changes'], updated['changes'])
 
     def test_real_monitor_start_stop_and_concurrent_checks_are_mutually_exclusive(self):
         entered, release = threading.Event(), threading.Event()
@@ -378,6 +510,24 @@ class RecoveryTests(OfflineCase):
                         GRADE_WATCH_COOKIE_ORIGIN='https://grades.example.invalid'):
             return Engine(self.root, fetcher=Mock(return_value=[row()]))
 
+    def test_memory_session_rolls_back_with_state_and_never_reaches_disk(self):
+        engine = Engine(self.root, fetcher=Mock(return_value=[row()]))
+        engine.update_settings(dict(source='http', route='session', grade_url='https://grades.invalid/g',
+                                    session_cookie='sid=private-one'))
+        status = engine.check()
+        self.assertTrue(status['configured'])
+        with patch.object(engine, 'save', side_effect=OSError):
+            with self.assertRaises(OSError):
+                engine.update_settings({'session_cookie': 'sid=private-two'})
+        self.assertEqual(engine.status(), status)
+        self.assertEqual(engine.settings.effective()['_session_cookie'], 'sid=private-one')
+        self.assertNotIn('private-', json.dumps([status, engine.settings.public()]))
+        for path in (engine.path, engine.settings.path):
+            self.assertNotIn('private-', path.read_text('utf-8'))
+        self.assertFalse(Engine(self.root).configured())
+        engine.update_settings({'session_cookie': 'sid=private-two'})
+        self.assertFalse(engine.status()['baseline_ready'])
+
     def test_session_cookie_generation_and_environment_snapshot(self):
         cfg = dict(source='http', route='session', grade_url='https://grades.example.invalid/result')
         Settings(self.root).update(cfg)
@@ -389,7 +539,8 @@ class RecoveryTests(OfflineCase):
         self.assertFalse(second.status()['baseline_ready'])
         self.assertNotIn('TOKEN=', first.path.read_text('utf-8'))
         self.assertNotIn('TOKEN=', json.dumps(first.status()))
-        self.assertNotIn('_session_cookie', json.dumps(first.settings.public()))
+        self.assertNotIn('_session_cookie', first.settings.public())
+        self.assertNotIn('TOKEN=', json.dumps(first.settings.public()))
 
     def test_session_missing_or_wrong_origin_not_configured(self):
         Settings(self.root).update(dict(source='http', route='session', grade_url='https://grades.example.invalid/result'))
